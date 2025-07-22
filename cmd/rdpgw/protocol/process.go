@@ -139,7 +139,9 @@ func (p *Processor) Process(ctx context.Context) error {
 					}
 				}
 				log.Printf("Establishing connection to RDP server: %s", host)
-				p.tunnel.rwc, err = net.DialTimeout("tcp", host, time.Second*15)
+				dialCtx, cancel := context.WithTimeout(ctx, time.Second*15)
+				p.tunnel.rwc, err = dialFromEnvironment(dialCtx, "tcp", host)
+				cancel()
 				if err != nil {
 					log.Printf("Error connecting to %s, %s", host, err)
 					msg := p.channelResponse(E_PROXY_INTERNALERROR)
