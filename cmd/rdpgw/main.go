@@ -73,6 +73,14 @@ func main() {
 		panic(err)
 	}
 	conf = config.Load(opts.ConfigFile)
+	hosts, err := conf.Server.EffectiveHosts()
+	if err != nil {
+		log.Fatalf("Invalid server destinations: %s", err)
+	}
+	destinationMappings, err := conf.Server.DestinationMappings()
+	if err != nil {
+		log.Fatalf("Invalid server destinations: %s", err)
+	}
 
 	// set callback url and external advertised gateway address
 	url, err := url.Parse(conf.Server.GatewayAddress)
@@ -92,7 +100,7 @@ func main() {
 	security.UserSigningKey = []byte(conf.Security.UserTokenSigningKey)
 	security.QuerySigningKey = []byte(conf.Security.QueryTokenSigningKey)
 	security.HostSelection = conf.Server.HostSelection
-	security.Hosts = conf.Server.Hosts
+	security.Hosts = hosts
 
 	// init session store
 	web.InitStore([]byte(conf.Server.SessionKey),
@@ -105,11 +113,12 @@ func main() {
 
 	// configure web backend
 	w := &web.Config{
-		QueryInfo:        security.QueryInfo,
-		QueryTokenIssuer: conf.Security.QueryTokenIssuer,
-		EnableUserToken:  conf.Security.EnableUserToken,
-		Hosts:            conf.Server.Hosts,
-		HostSelection:    conf.Server.HostSelection,
+		QueryInfo:           security.QueryInfo,
+		QueryTokenIssuer:    conf.Security.QueryTokenIssuer,
+		EnableUserToken:     conf.Security.EnableUserToken,
+		Hosts:               hosts,
+		DestinationMappings: destinationMappings,
+		HostSelection:       conf.Server.HostSelection,
 		RdpOpts: web.RdpOpts{
 			UsernameTemplate:   conf.Client.UsernameTemplate,
 			SplitUserDomain:    conf.Client.SplitUserDomain,
@@ -193,11 +202,18 @@ func main() {
 			DisableAll: conf.Caps.DisableRedirect,
 			EnableAll:  conf.Caps.RedirectAll,
 		},
-		IdleTimeout:   conf.Caps.IdleTimeout,
-		SmartCardAuth: conf.Caps.SmartCardAuth,
-		TokenAuth:     conf.Caps.TokenAuth,
-		ReceiveBuf:    conf.Server.ReceiveBuf,
-		SendBuf:       conf.Server.SendBuf,
+		IdleTimeout:         conf.Caps.IdleTimeout,
+		SmartCardAuth:       conf.Caps.SmartCardAuth,
+		TokenAuth:           conf.Caps.TokenAuth,
+		DestinationMappings: destinationMappings,
+		ReceiveBuf:          conf.Server.ReceiveBuf,
+		SendBuf:             conf.Server.SendBuf,
+	}
+	if conf.Server.HostSelection == "any" {
+		gw.DestinationPolicy = protocol.NewDestinationPolicy(
+			conf.Server.AllowedDestinationPorts,
+			conf.Server.AllowPrivateDestinations,
+		)
 	}
 
 	if conf.Caps.TokenAuth {

@@ -3,9 +3,12 @@ package config
 import (
 	"fmt"
 	"log"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 
+	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/protocol"
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/security"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/confmap"
@@ -80,35 +83,110 @@ type Configuration struct {
 }
 
 type ServerConfig struct {
-	GatewayAddress       string   `koanf:"gatewayaddress"`
-	Port                 int      `koanf:"port"`
-	CertFile             string   `koanf:"certfile"`
-	KeyFile              string   `koanf:"keyfile"`
-	Hosts                []string `koanf:"hosts"`
-	HostSelection        string   `koanf:"hostselection"`
-	SessionKey           string   `koanf:"sessionkey"`
-	SessionEncryptionKey string   `koanf:"sessionencryptionkey"`
-	SessionStore         string   `koanf:"sessionstore"`
-	MaxSessionLength     int      `koanf:"maxsessionlength"`
-	SendBuf              int      `koanf:"sendbuf"`
-	ReceiveBuf           int      `koanf:"receivebuf"`
-	Tls                  string   `koanf:"tls"`
-	Authentication       []string `koanf:"authentication"`
-	AuthSocket           string   `koanf:"authsocket"`
-	BasicAuthTimeout     int      `koanf:"basicauthtimeout"`
+	GatewayAddress       string              `koanf:"gatewayaddress"`
+	Port                 int                 `koanf:"port"`
+	CertFile             string              `koanf:"certfile"`
+	KeyFile              string              `koanf:"keyfile"`
+	Hosts                []string            `koanf:"hosts"`
+	Destinations         []DestinationConfig `koanf:"destinations"`
+	HostSelection        string              `koanf:"hostselection"`
+	SessionKey           string              `koanf:"sessionkey"`
+	SessionEncryptionKey string              `koanf:"sessionencryptionkey"`
+	SessionStore         string              `koanf:"sessionstore"`
+	MaxSessionLength     int                 `koanf:"maxsessionlength"`
+	SendBuf              int                 `koanf:"sendbuf"`
+	ReceiveBuf           int                 `koanf:"receivebuf"`
+	Tls                  string              `koanf:"tls"`
+	Authentication       []string            `koanf:"authentication"`
+	AuthSocket           string              `koanf:"authsocket"`
+	BasicAuthTimeout     int                 `koanf:"basicauthtimeout"`
 	// AllowedDestinationPorts gates the TCP ports `hostselection: any` may
-	// forward to. Empty defaults to {3389}. Ignored for the curated host
-	// modes (roundrobin, signed, unsigned).
+	// forward to. Empty defaults to {3389}. Explicit Destinations and the
+	// curated host modes (roundrobin, signed, unsigned) are exempt.
 	AllowedDestinationPorts []int `koanf:"alloweddestinationports"`
 	// AllowPrivateDestinations, when true, lets `hostselection: any`
-	// forward to loopback, RFC1918, link-local, and IPv6 ULA targets.
-	// Default false.
+	// forward to loopback, RFC1918, shared-address, link-local, and IPv6 ULA targets.
+	// Default false. Explicit Destinations are exempt.
 	AllowPrivateDestinations bool `koanf:"allowprivatedestinations"`
 	// TrustedProxies is the CIDR allow-list of upstream proxies whose
 	// X-Forwarded-For header is honored when deriving the client IP.
 	// Empty (the default) makes the gateway ignore X-Forwarded-For
 	// entirely and use r.RemoteAddr.
 	TrustedProxies []string `koanf:"trustedproxies"`
+}
+
+type DestinationConfig struct {
+	Hostname string `koanf:"hostname"`
+	Address  string `koanf:"address"`
+	Port     int    `koanf:"port"`
+}
+
+func (d DestinationConfig) Endpoints() (requested string, dial string, err error) {
+	hostname := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d.Hostname), "."))
+	if hostname == "" || strings.ContainsAny(hostname, " :/[]") {
+		return "", "", fmt.Errorf("invalid destination hostname %q", d.Hostname)
+	}
+
+	ip := net.ParseIP(strings.TrimSpace(d.Address))
+	if ip == nil {
+		return "", "", fmt.Errorf("destination %q has invalid IP address %q", hostname, d.Address)
+	}
+
+	port := d.Port
+	if port == 0 {
+		port = 3389
+	}
+	if port < 1 || port > 65535 {
+		return "", "", fmt.Errorf("destination %q has invalid port %d", hostname, d.Port)
+	}
+
+	requested, err = protocol.CanonicalHostPort(net.JoinHostPort(hostname, strconv.Itoa(port)))
+	if err != nil {
+		return "", "", err
+	}
+	return requested, net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
+}
+
+func (s *ServerConfig) DestinationMappings() (map[string]string, error) {
+	mappings := make(map[string]string, len(s.Destinations))
+	for _, destination := range s.Destinations {
+		requested, dial, err := destination.Endpoints()
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := mappings[requested]; exists {
+			return nil, fmt.Errorf("duplicate destination %q", requested)
+		}
+		mappings[requested] = dial
+	}
+	return mappings, nil
+}
+
+func (s *ServerConfig) EffectiveHosts() ([]string, error) {
+	if _, err := s.DestinationMappings(); err != nil {
+		return nil, err
+	}
+
+	hosts := make([]string, 0, len(s.Hosts)+len(s.Destinations))
+	seen := make(map[string]struct{}, len(s.Hosts)+len(s.Destinations))
+	for _, host := range s.Hosts {
+		key := strings.ToLower(host)
+		if canonical, err := protocol.CanonicalHostPort(host); err == nil {
+			key = canonical
+		}
+		if _, exists := seen[key]; !exists {
+			hosts = append(hosts, host)
+			seen[key] = struct{}{}
+		}
+	}
+	for _, destination := range s.Destinations {
+		requested, _, _ := destination.Endpoints()
+		if _, exists := seen[requested]; !exists {
+			hosts = append(hosts, requested)
+			seen[requested] = struct{}{}
+		}
+	}
+	return hosts, nil
 }
 
 type KerberosConfig struct {
@@ -123,13 +201,13 @@ type OpenIDConfig struct {
 }
 
 type HeaderConfig struct {
-	UserHeader      string `koanf:"userheader"`
-	UserIdHeader    string `koanf:"useridheader"`
-	EmailHeader     string `koanf:"emailheader"`
+	UserHeader        string `koanf:"userheader"`
+	UserIdHeader      string `koanf:"useridheader"`
+	EmailHeader       string `koanf:"emailheader"`
 	DisplayNameHeader string `koanf:"displaynameheader"`
 	// TrustedProxies is the CIDR allow-list of upstream proxies allowed to
 	// stamp UserHeader (and friends). Empty disables header auth at runtime.
-	TrustedProxies  []string `koanf:"trustedproxies"`
+	TrustedProxies []string `koanf:"trustedproxies"`
 }
 
 type RDGCapsConfig struct {
@@ -208,6 +286,28 @@ func ToCamel(s string) string {
 
 var Conf Configuration
 
+func unmarshalConfiguration(k *koanf.Koanf, conf *Configuration) error {
+	koanfTag := koanf.UnmarshalConf{Tag: "koanf"}
+	sections := []struct {
+		name   string
+		target interface{}
+	}{
+		{name: "Server", target: &conf.Server},
+		{name: "OpenId", target: &conf.OpenId},
+		{name: "Header", target: &conf.Header},
+		{name: "Caps", target: &conf.Caps},
+		{name: "Security", target: &conf.Security},
+		{name: "Client", target: &conf.Client},
+		{name: "Kerberos", target: &conf.Kerberos},
+	}
+	for _, section := range sections {
+		if err := k.UnmarshalWithConf(section.name, section.target, koanfTag); err != nil {
+			return fmt.Errorf("decode %s configuration: %w", section.name, err)
+		}
+	}
+	return nil
+}
+
 func Load(configFile string) Configuration {
 
 	var k = koanf.New(".")
@@ -250,14 +350,14 @@ func Load(configFile string) Configuration {
 		log.Fatalf("Error loading config from environment: %v", err)
 	}
 
-	koanfTag := koanf.UnmarshalConf{Tag: "koanf"}
-	k.UnmarshalWithConf("Server", &Conf.Server, koanfTag)
-	k.UnmarshalWithConf("OpenId", &Conf.OpenId, koanfTag)
-	k.UnmarshalWithConf("Header", &Conf.Header, koanfTag)
-	k.UnmarshalWithConf("Caps", &Conf.Caps, koanfTag)
-	k.UnmarshalWithConf("Security", &Conf.Security, koanfTag)
-	k.UnmarshalWithConf("Client", &Conf.Client, koanfTag)
-	k.UnmarshalWithConf("Kerberos", &Conf.Kerberos, koanfTag)
+	loaded := Configuration{}
+	if err := unmarshalConfiguration(k, &loaded); err != nil {
+		log.Fatalf("Error decoding configuration: %v", err)
+	}
+	Conf = loaded
+	if _, err := Conf.Server.DestinationMappings(); err != nil {
+		log.Fatalf("invalid server destinations: %s", err)
+	}
 
 	if err := checkDefaultSecrets(&Conf); err != nil {
 		log.Fatalf("refusing to start: %s", err)

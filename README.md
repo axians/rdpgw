@@ -161,22 +161,33 @@ Server:
  Hosts:
   - localhost:3389
   - my-{{ preferred_username }}-host:3389
+ # Optional static hostname-to-IP mappings. The hostname is authorized and
+ # remains visible to the RDP client for certificate validation, while rdpgw
+ # opens the upstream TCP connection to the address. Port defaults to 3389.
+ # Destinations are automatically added to the host list; do not duplicate
+ # them under Hosts. If duplicated, the Destination address takes precedence.
+ Destinations:
+  - Hostname: rdp.example.com
+    Address: 192.0.2.42
+    Port: 3389
  # if true the server randomly selects a host to connect to
  # valid options are: 
  #  - roundrobin, which selects a random host from the list (default)
  #  - signed, a listed host specified in the signed query parameter
  #  - unsigned, a listed host specified in the query parameter
- #  - any, allow any host specified in the query parameter, gated by the
+ #  - any, allow a host specified in the query parameter. Explicit
+ #    Destinations are curated exceptions; other hosts are gated by the
  #    AllowedDestinationPorts / AllowPrivateDestinations options below.
  HostSelection: roundrobin 
  # When HostSelection: any, only these TCP ports may be forwarded to.
- # Empty defaults to [3389]. Ignored for the curated host modes
- # (roundrobin, signed, unsigned).
+ # Empty defaults to [3389]. Ignored for explicit Destinations and the
+ # curated host modes (roundrobin, signed, unsigned).
  # AllowedDestinationPorts:
  #  - 3389
- # When HostSelection: any, refuse to forward to loopback / RFC1918 /
- # link-local / IPv6 ULA / unspecified / multicast destinations unless
- # this is true. Default false. Has no effect on the curated host modes.
+ # When HostSelection: any, refuse to forward to loopback / RFC1918 / CGNAT /
+ # shared / link-local / IPv6 ULA / unspecified / multicast destinations
+ # unless this is true. Default false. Has no effect on explicit Destinations or
+ # the curated host modes.
  # AllowPrivateDestinations: false
  # CIDR allow-list of upstream proxies whose X-Forwarded-For header is
  # trusted when deriving the client IP. Empty (default) makes the

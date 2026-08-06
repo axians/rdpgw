@@ -2,9 +2,12 @@ package protocol
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +15,247 @@ import (
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/identity"
 	"github.com/patrickmn/go-cache"
 )
+
+func TestOpenHostUsesDestinationMapping(t *testing.T) {
+	var dialed string
+	gw := Gateway{
+		DestinationMappings: map[string]string{
+			"rdp.example.com:3389": "10.0.0.42:3389",
+		},
+		DestinationPolicy: NewDestinationPolicy(nil, false),
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = address
+			return nil, errors.New("stop after recording destination")
+		},
+	}
+
+	_, destination, err := gw.openHost(context.Background(), "RDP.EXAMPLE.COM.:3389")
+	if err == nil {
+		t.Fatal("openHost unexpectedly succeeded")
+	}
+	if destination != "10.0.0.42:3389" || dialed != destination {
+		t.Fatalf("openHost dialed %q and returned %q", dialed, destination)
+	}
+}
+
+func TestAuthorizeAndOpenHostChecksFQDNBeforeDialingMappedIP(t *testing.T) {
+	events := make([]string, 0, 2)
+	gw := Gateway{
+		CheckHost: func(ctx context.Context, host string) (bool, error) {
+			events = append(events, "authorize "+host)
+			return host == "rdp.example.com:3389", nil
+		},
+		DestinationMappings: map[string]string{
+			"rdp.example.com:3389": "192.0.2.42:3389",
+		},
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			events = append(events, "dial "+address)
+			return nil, errors.New("stop after recording destination")
+		},
+	}
+
+	_, _, _ = gw.authorizeAndOpenHost(context.Background(), "rdp.example.com:3389")
+	want := []string{"authorize rdp.example.com:3389", "dial 192.0.2.42:3389"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
+
+func TestAuthorizeAndOpenHostDoesNotDialDeniedHost(t *testing.T) {
+	dialed := false
+	gw := Gateway{
+		CheckHost: func(ctx context.Context, host string) (bool, error) {
+			return false, nil
+		},
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = true
+			return nil, nil
+		},
+	}
+
+	_, _, err := gw.authorizeAndOpenHost(context.Background(), "denied.example.com:3389")
+	if !errors.Is(err, ErrHostNotAllowed) || dialed {
+		t.Fatalf("authorizeAndOpenHost returned %v with dialed=%v", err, dialed)
+	}
+}
+
+func TestOpenHostLeavesUnmappedDestinationUnchanged(t *testing.T) {
+	var dialed string
+	gw := Gateway{
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = address
+			return nil, errors.New("stop after recording destination")
+		},
+	}
+
+	const host = "legacy.example.com:3389"
+	_, destination, _ := gw.openHost(context.Background(), host)
+	if destination != host || dialed != host {
+		t.Fatalf("openHost dialed %q and returned %q, want %q", dialed, destination, host)
+	}
+}
+
+func TestOpenHostDestinationPolicyDialsValidatedIP(t *testing.T) {
+	policy := NewDestinationPolicy(nil, false)
+	policy.lookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("8.8.8.8")}, nil
+	}
+	var dialed string
+	gw := Gateway{
+		DestinationPolicy: policy,
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = address
+			return nil, errors.New("stop after recording destination")
+		},
+	}
+
+	_, destination, _ := gw.openHost(context.Background(), "rdp.example.com:3389")
+	if destination != "8.8.8.8:3389" || dialed != destination {
+		t.Fatalf("openHost dialed %q and returned %q", dialed, destination)
+	}
+}
+
+func TestOpenHostDestinationPolicyTriesAllValidatedIPs(t *testing.T) {
+	policy := NewDestinationPolicy(nil, false)
+	policy.lookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("8.8.8.8"), net.ParseIP("1.1.1.1")}, nil
+	}
+	var dialed []string
+	gw := Gateway{
+		DestinationPolicy: policy,
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = append(dialed, address)
+			if address == "8.8.8.8:3389" {
+				return nil, errors.New("first address unavailable")
+			}
+			return nil, nil
+		},
+	}
+
+	_, destination, err := gw.openHost(context.Background(), "rdp.example.com:3389")
+	if err != nil {
+		t.Fatalf("openHost returned an error: %v", err)
+	}
+	wantDialed := []string{"8.8.8.8:3389", "1.1.1.1:3389"}
+	if destination != "1.1.1.1:3389" || !reflect.DeepEqual(dialed, wantDialed) {
+		t.Fatalf("openHost dialed %v and returned %q", dialed, destination)
+	}
+}
+
+func TestAuthorizeAndOpenHostAppliesDeadlineToResolution(t *testing.T) {
+	deadlineSeen := false
+	policy := NewDestinationPolicy(nil, false)
+	policy.lookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+		_, deadlineSeen = ctx.Deadline()
+		return nil, errors.New("stop after checking context")
+	}
+	dialed := false
+	gw := Gateway{
+		CheckHost: func(ctx context.Context, host string) (bool, error) {
+			return true, nil
+		},
+		DestinationPolicy: policy,
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = true
+			return nil, nil
+		},
+	}
+
+	_, _, _ = gw.authorizeAndOpenHost(context.Background(), "rdp.example.com:3389")
+	if !deadlineSeen || dialed {
+		t.Fatalf("authorizeAndOpenHost resolved with deadline=%v and dialed=%v", deadlineSeen, dialed)
+	}
+}
+
+func TestOpenHostPreservesResolverCancellation(t *testing.T) {
+	policy := NewDestinationPolicy(nil, false)
+	policy.lookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+		return nil, context.Canceled
+	}
+	gw := Gateway{DestinationPolicy: policy}
+
+	_, _, err := gw.openHost(context.Background(), "rdp.example.com:3389")
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrHostNotAllowed) {
+		t.Fatalf("openHost returned %v, want context cancellation without access denial", err)
+	}
+}
+
+func TestOpenHostCancelsActiveDial(t *testing.T) {
+	started := make(chan struct{})
+	gw := Gateway{
+		dialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			close(started)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	result := make(chan error, 1)
+	go func() {
+		_, _, err := gw.openHost(ctx, "rdp.example.com:3389")
+		result <- err
+	}()
+	<-started
+	cancel()
+
+	select {
+	case err := <-result:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("openHost returned %v, want context cancellation", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("openHost did not stop after cancellation")
+	}
+}
+
+func TestOpenHostStartsFallbackWhileFirstDialIsPending(t *testing.T) {
+	policy := NewDestinationPolicy(nil, false)
+	policy.lookupIP = func(ctx context.Context, host string) ([]net.IP, error) {
+		return []net.IP{net.ParseIP("8.8.8.8"), net.ParseIP("1.1.1.1")}, nil
+	}
+	firstCanceled := make(chan struct{})
+	gw := Gateway{
+		DestinationPolicy: policy,
+		dialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			if address == "8.8.8.8:3389" {
+				<-ctx.Done()
+				close(firstCanceled)
+				return nil, ctx.Err()
+			}
+			return nil, nil
+		},
+	}
+
+	_, destination, err := gw.openHost(context.Background(), "rdp.example.com:3389")
+	if err != nil || destination != "1.1.1.1:3389" {
+		t.Fatalf("openHost returned destination %q and error %v", destination, err)
+	}
+	select {
+	case <-firstCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("successful fallback did not cancel the first dial")
+	}
+}
+
+func TestOpenHostDestinationPolicyRejectsPrivateIPBeforeDial(t *testing.T) {
+	for _, host := range []string{"10.0.0.1:3389", "100.64.0.1:3389"} {
+		t.Run(host, func(t *testing.T) {
+			dialed := false
+			gw := Gateway{
+				DestinationPolicy: NewDestinationPolicy(nil, false),
+				dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+					dialed = true
+					return nil, nil
+				},
+			}
+
+			_, _, err := gw.openHost(context.Background(), host)
+			if !errors.Is(err, ErrHostNotAllowed) || dialed {
+				t.Fatalf("openHost returned %v with dialed=%v", err, dialed)
+			}
+		})
+	}
+}
 
 func TestHeaderHasToken(t *testing.T) {
 	cases := []struct {

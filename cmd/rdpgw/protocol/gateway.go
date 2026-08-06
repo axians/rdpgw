@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -28,6 +29,20 @@ type CheckPAACookieFunc func(context.Context, string) (bool, error)
 type CheckClientNameFunc func(context.Context, string) (bool, error)
 type CheckHostFunc func(context.Context, string) (bool, error)
 
+var ErrHostNotAllowed = errors.New("destination denied by security policy")
+
+func CanonicalHostPort(hostport string) (string, error) {
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return "", fmt.Errorf("invalid destination %q: %w", hostport, err)
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" {
+		return "", fmt.Errorf("invalid destination %q: hostname is empty", hostport)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
 type Gateway struct {
 	// CheckPAACookie verifies if the PAA cookie sent by the client is valid
 	CheckPAACookie CheckPAACookieFunc
@@ -37,6 +52,13 @@ type Gateway struct {
 
 	// CheckHost verifies if the client is allowed to connect to the remote host
 	CheckHost CheckHostFunc
+
+	// DestinationMappings maps an authorized hostname and port to the IP address
+	// and port used for the upstream TCP connection.
+	DestinationMappings map[string]string
+	// DestinationPolicy validates and resolves dynamic destinations. A nil
+	// policy preserves the curated host-selection behavior.
+	DestinationPolicy *DestinationPolicy
 
 	// RedirectFlags sets what devices the client is allowed to redirect to the remote host
 	RedirectFlags RedirectFlags
@@ -52,6 +74,128 @@ type Gateway struct {
 
 	ReceiveBuf int
 	SendBuf    int
+
+	dialTimeout func(network, address string, timeout time.Duration) (net.Conn, error)
+	dialContext func(ctx context.Context, network, address string) (net.Conn, error)
+}
+
+func (g *Gateway) openHost(ctx context.Context, host string) (net.Conn, string, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	canonical, err := CanonicalHostPort(host)
+	if err != nil {
+		return nil, host, err
+	}
+	destinations := []string{host}
+	if mapped, ok := g.DestinationMappings[canonical]; ok {
+		destinations = []string{mapped}
+	} else if g.DestinationPolicy != nil {
+		destinations, err = g.DestinationPolicy.Resolve(dialCtx, host)
+		if err != nil {
+			if errors.Is(err, errDestinationDenied) {
+				return nil, host, fmt.Errorf("%w: %v", ErrHostNotAllowed, err)
+			}
+			return nil, host, err
+		}
+	}
+	return g.dialDestinations(dialCtx, host, destinations)
+}
+
+type dialResult struct {
+	conn        net.Conn
+	destination string
+	err         error
+}
+
+func (g *Gateway) dial(ctx context.Context, destination string) (net.Conn, error) {
+	if g.dialContext != nil {
+		return g.dialContext(ctx, "tcp", destination)
+	}
+	if g.dialTimeout != nil {
+		timeout := 15 * time.Second
+		if deadline, ok := ctx.Deadline(); ok {
+			timeout = time.Until(deadline)
+		}
+		return g.dialTimeout("tcp", destination, timeout)
+	}
+	dialer := &net.Dialer{}
+	return dialer.DialContext(ctx, "tcp", destination)
+}
+
+func (g *Gateway) dialDestinations(ctx context.Context, host string, destinations []string) (net.Conn, string, error) {
+	if len(destinations) == 0 {
+		return nil, host, errors.New("no destination addresses available")
+	}
+
+	dialCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan dialResult)
+	launch := func(destination string) {
+		go func() {
+			conn, err := g.dial(dialCtx, destination)
+			select {
+			case results <- dialResult{conn: conn, destination: destination, err: err}:
+			case <-dialCtx.Done():
+				if conn != nil {
+					conn.Close()
+				}
+			}
+		}()
+	}
+
+	const fallbackDelay = 300 * time.Millisecond
+	timer := time.NewTimer(fallbackDelay)
+	defer timer.Stop()
+	launched := 1
+	completed := 0
+	launch(destinations[0])
+	var lastErr error
+	lastDestination := host
+	for completed < len(destinations) {
+		var fallback <-chan time.Time
+		if launched < len(destinations) {
+			fallback = timer.C
+		}
+		select {
+		case <-ctx.Done():
+			return nil, lastDestination, ctx.Err()
+		case result := <-results:
+			completed++
+			lastDestination = result.destination
+			if result.err == nil {
+				return result.conn, result.destination, nil
+			}
+			lastErr = result.err
+			if launched < len(destinations) {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				launch(destinations[launched])
+				launched++
+				timer.Reset(fallbackDelay)
+			}
+		case <-fallback:
+			launch(destinations[launched])
+			launched++
+			if launched < len(destinations) {
+				timer.Reset(fallbackDelay)
+			}
+		}
+	}
+	return nil, lastDestination, lastErr
+}
+
+func (g *Gateway) authorizeAndOpenHost(ctx context.Context, host string) (net.Conn, string, error) {
+	if g.CheckHost != nil {
+		if ok, _ := g.CheckHost(ctx, host); !ok {
+			return nil, host, ErrHostNotAllowed
+		}
+	}
+	return g.openHost(ctx, host)
 }
 
 var upgrader = websocket.Upgrader{}

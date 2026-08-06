@@ -341,12 +341,9 @@ func TestHostSelectionIntegration(t *testing.T) {
 			name:          "any host allowed",
 			hostSelection: "any",
 			hosts:         []string{"host1.com"},
-			// TEST-NET-3 literal stays in the policy's "publicly
-			// routable + RDP port" branch, which is the only thing
-			// `any` mode accepts by default.
-			queryParams: "?host=203.0.113.5:3389",
-			expectHost:  "203.0.113.5:3389",
-			expectError: false,
+			queryParams:   "?host=8.8.4.4:3389",
+			expectHost:    "8.8.4.4:3389",
+			expectError:   false,
 		},
 	}
 

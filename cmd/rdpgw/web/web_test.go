@@ -84,10 +84,9 @@ func TestGetHost(t *testing.T) {
 		t.Fatalf("host %s is not equal to input %s", host, hosts[0])
 	}
 
-	// check any -- TEST-NET-3 literal stays in the policy's "publicly
-	// routable" branch so this case still exercises the happy path.
+	// check any with a public address
 	c.HostSelection = "any"
-	test := "203.0.113.5:3389"
+	test := "8.8.8.8:3389"
 	vals.Set("host", test)
 	u.RawQuery = vals.Encode()
 	h = c.NewHandler()
@@ -137,6 +136,10 @@ func TestGetHostAnyRejectsSensitiveDestinations(t *testing.T) {
 		{"rfc1918 10/8", "10.0.0.5:3389"},
 		{"rfc1918 192.168/16", "192.168.1.10:3389"},
 		{"rfc1918 172.16/12", "172.16.5.10:3389"},
+		{"shared address space", "100.64.0.1:3389"},
+		{"benchmark range", "198.18.0.1:3389"},
+		{"reserved range", "240.0.0.1:3389"},
+		{"documentation range", "203.0.113.5:3389"},
 		{"ipv6 loopback", "[::1]:3389"},
 		{"ipv6 ula", "[fc00::1]:3389"},
 		{"non-rdp port on public host", "203.0.113.5:6379"},
@@ -188,6 +191,29 @@ func TestGetHostAnyAllowsExplicitOptIn(t *testing.T) {
 		if got != target {
 			t.Errorf("getHost(%q) = %q, want unchanged", target, got)
 		}
+	}
+}
+
+func TestGetHostAnyAllowsExplicitMappedDestination(t *testing.T) {
+	c := Config{
+		HostSelection: "any",
+		Hosts:         hosts,
+		DestinationMappings: map[string]string{
+			"rdp.example.com:3389": "10.0.0.5:3389",
+		},
+	}
+	h := c.NewHandler()
+	u := &url.URL{Host: "example.com"}
+	values := u.Query()
+	values.Set("host", "RDP.EXAMPLE.COM.:3389")
+	u.RawQuery = values.Encode()
+
+	got, err := h.getHost(context.Background(), u)
+	if err != nil {
+		t.Fatalf("getHost rejected explicit mapping: %v", err)
+	}
+	if got != "rdp.example.com:3389" {
+		t.Fatalf("getHost returned %q, want canonical mapped destination", got)
 	}
 }
 

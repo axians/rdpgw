@@ -12,17 +12,16 @@ import (
 	"html/template"
 	"log"
 	rnd "math/rand"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/andrewheberle/rdpsign"
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/identity"
+	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/protocol"
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/rdp"
 )
 
@@ -31,28 +30,30 @@ type UserTokenGeneratorFunc func(context.Context, string) (string, error)
 type QueryInfoFunc func(context.Context, string, string) (string, error)
 
 type Config struct {
-	PAATokenGenerator  TokenGeneratorFunc
-	UserTokenGenerator UserTokenGeneratorFunc
-	QueryInfo          QueryInfoFunc
-	QueryTokenIssuer   string
-	EnableUserToken    bool
-	Hosts              []string
-	HostSelection      string
-	GatewayAddress     *url.URL
-	RdpOpts            RdpOpts
-	TemplateFile       string
-	RdpSigningCert     string
-	RdpSigningKey      string
-	TemplatesPath      string
+	PAATokenGenerator   TokenGeneratorFunc
+	UserTokenGenerator  UserTokenGeneratorFunc
+	QueryInfo           QueryInfoFunc
+	QueryTokenIssuer    string
+	EnableUserToken     bool
+	Hosts               []string
+	DestinationMappings map[string]string
+	HostSelection       string
+	GatewayAddress      *url.URL
+	RdpOpts             RdpOpts
+	TemplateFile        string
+	RdpSigningCert      string
+	RdpSigningKey       string
+	TemplatesPath       string
 	// AllowedDestinationPorts gates which TCP ports the `any` host-selection
-	// mode may forward to. Empty defaults to {3389}. Ignored for
-	// roundrobin / signed / unsigned where the operator already curates the
-	// hosts list.
+	// mode may forward to. Empty defaults to {3389}. Explicit destination
+	// mappings and roundrobin / signed / unsigned are operator-curated and
+	// therefore exempt.
 	AllowedDestinationPorts []int
 	// AllowPrivateDestinations, when true, lets `any` mode forward to
 	// loopback / RFC1918 / link-local / IPv6 ULA destinations. Default
 	// false: only globally-routable addresses are accepted. Operators that
-	// genuinely need to reach private destinations from `any` must opt in.
+	// genuinely need arbitrary private destinations from `any` must opt in;
+	// explicit destination mappings are always treated as curated targets.
 	AllowPrivateDestinations bool
 }
 
@@ -94,102 +95,47 @@ type RdpOpts struct {
 }
 
 type Handler struct {
-	paaTokenGenerator  TokenGeneratorFunc
-	enableUserToken    bool
-	userTokenGenerator UserTokenGeneratorFunc
-	queryInfo          QueryInfoFunc
-	queryTokenIssuer   string
-	gatewayAddress     *url.URL
-	hosts              []string
-	hostSelection      string
-	rdpOpts            RdpOpts
-	rdpDefaults        string
-	rdpSigner          *rdpsign.Signer
-	templatesPath      string
-	webConfig          *WebConfig
-	htmlTemplate       *template.Template
-	destPolicy         destinationPolicy
+	paaTokenGenerator   TokenGeneratorFunc
+	enableUserToken     bool
+	userTokenGenerator  UserTokenGeneratorFunc
+	queryInfo           QueryInfoFunc
+	queryTokenIssuer    string
+	gatewayAddress      *url.URL
+	hosts               []string
+	destinationMappings map[string]string
+	hostSelection       string
+	rdpOpts             RdpOpts
+	rdpDefaults         string
+	rdpSigner           *rdpsign.Signer
+	templatesPath       string
+	webConfig           *WebConfig
+	htmlTemplate        *template.Template
+	destPolicy          destinationPolicy
 }
 
 // destinationPolicy gates the host strings accepted in `any` host-selection
 // mode. With `signed` / `unsigned` / `roundrobin` the operator curates the
 // hosts list; with `any` the value comes from the request, so the gateway
 // must ensure it isn't being asked to act as a TCP relay against an
-// internal-only target.
+// internal-only or shared-address target.
 type destinationPolicy struct {
-	allowedPorts             map[int]struct{}
-	allowPrivateDestinations bool
+	resolver *protocol.DestinationPolicy
 }
 
 func newDestinationPolicy(allowedPorts []int, allowPrivate bool) destinationPolicy {
-	if len(allowedPorts) == 0 {
-		allowedPorts = []int{3389}
-	}
-	set := make(map[int]struct{}, len(allowedPorts))
-	for _, p := range allowedPorts {
-		set[p] = struct{}{}
-	}
-	return destinationPolicy{
-		allowedPorts:             set,
-		allowPrivateDestinations: allowPrivate,
-	}
+	return destinationPolicy{resolver: protocol.NewDestinationPolicy(allowedPorts, allowPrivate)}
 }
 
 // allow validates a host:port (or bare host) string against the policy.
 // Returns nil if the destination is acceptable, an error otherwise. The
 // zero-value policy is treated as the secure default ({3389}, public-only).
-func (p destinationPolicy) allow(hostport string) error {
-	host, port, err := net.SplitHostPort(hostport)
-	if err != nil {
-		// no port present -- assume the protocol default
-		host = hostport
-		port = "3389"
+func (p destinationPolicy) allow(ctx context.Context, hostport string) error {
+	resolver := p.resolver
+	if resolver == nil {
+		resolver = protocol.NewDestinationPolicy(nil, false)
 	}
-	portNum, err := strconv.Atoi(port)
-	if err != nil {
-		return fmt.Errorf("invalid port %q in %q", port, hostport)
-	}
-	allowedPorts := p.allowedPorts
-	if len(allowedPorts) == 0 {
-		allowedPorts = map[int]struct{}{3389: {}}
-	}
-	if _, ok := allowedPorts[portNum]; !ok {
-		return fmt.Errorf("port %d not in allow-list", portNum)
-	}
-
-	if p.allowPrivateDestinations {
-		return nil
-	}
-
-	if ip := net.ParseIP(host); ip != nil {
-		return checkPublicIP(host, ip)
-	}
-	addrs, err := net.LookupIP(host)
-	if err != nil {
-		return fmt.Errorf("cannot resolve %q: %s", host, err)
-	}
-	for _, ip := range addrs {
-		if err := checkPublicIP(host, ip); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func checkPublicIP(host string, ip net.IP) error {
-	switch {
-	case ip.IsLoopback():
-		return fmt.Errorf("destination %q (%s) is loopback", host, ip)
-	case ip.IsPrivate():
-		return fmt.Errorf("destination %q (%s) is in a private range", host, ip)
-	case ip.IsLinkLocalUnicast():
-		return fmt.Errorf("destination %q (%s) is link-local", host, ip)
-	case ip.IsUnspecified():
-		return fmt.Errorf("destination %q (%s) is unspecified", host, ip)
-	case ip.IsMulticast():
-		return fmt.Errorf("destination %q (%s) is multicast", host, ip)
-	}
-	return nil
+	_, err := resolver.Resolve(ctx, hostport)
+	return err
 }
 
 func (c *Config) NewHandler() *Handler {
@@ -198,18 +144,19 @@ func (c *Config) NewHandler() *Handler {
 	}
 
 	handler := &Handler{
-		paaTokenGenerator:  c.PAATokenGenerator,
-		enableUserToken:    c.EnableUserToken,
-		userTokenGenerator: c.UserTokenGenerator,
-		queryInfo:          c.QueryInfo,
-		queryTokenIssuer:   c.QueryTokenIssuer,
-		gatewayAddress:     c.GatewayAddress,
-		hosts:              c.Hosts,
-		hostSelection:      c.HostSelection,
-		rdpOpts:            c.RdpOpts,
-		rdpDefaults:        c.TemplateFile,
-		templatesPath:      c.TemplatesPath,
-		destPolicy:         newDestinationPolicy(c.AllowedDestinationPorts, c.AllowPrivateDestinations),
+		paaTokenGenerator:   c.PAATokenGenerator,
+		enableUserToken:     c.EnableUserToken,
+		userTokenGenerator:  c.UserTokenGenerator,
+		queryInfo:           c.QueryInfo,
+		queryTokenIssuer:    c.QueryTokenIssuer,
+		gatewayAddress:      c.GatewayAddress,
+		hosts:               c.Hosts,
+		destinationMappings: c.DestinationMappings,
+		hostSelection:       c.HostSelection,
+		rdpOpts:             c.RdpOpts,
+		rdpDefaults:         c.TemplateFile,
+		templatesPath:       c.TemplatesPath,
+		destPolicy:          newDestinationPolicy(c.AllowedDestinationPorts, c.AllowPrivateDestinations),
 	}
 
 	// set up RDP signer if config values are set
@@ -496,7 +443,13 @@ func (h *Handler) getHost(ctx context.Context, u *url.URL) (string, error) {
 		if !ok {
 			return "", errors.New("invalid query parameter")
 		}
-		if err := h.destPolicy.allow(hosts[0]); err != nil {
+		canonical, err := protocol.CanonicalHostPort(hosts[0])
+		if err == nil {
+			if _, mapped := h.destinationMappings[canonical]; mapped {
+				return canonical, nil
+			}
+		}
+		if err := h.destPolicy.allow(ctx, hosts[0]); err != nil {
 			log.Printf("rejecting `any` destination %q: %s", hosts[0], err)
 			return "", fmt.Errorf("destination not allowed: %s", err)
 		}
