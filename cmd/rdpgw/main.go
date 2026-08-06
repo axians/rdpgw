@@ -73,14 +73,13 @@ func main() {
 		panic(err)
 	}
 	conf = config.Load(opts.ConfigFile)
-	hosts, err := conf.Server.EffectiveHosts()
+	initialPolicy, err := buildGatewayPolicy(conf.Server)
 	if err != nil {
-		log.Fatalf("Invalid server destinations: %s", err)
+		log.Fatalf("Invalid server destination policy: %s", err)
 	}
-	destinationMappings, err := conf.Server.DestinationMappings()
-	if err != nil {
-		log.Fatalf("Invalid server destinations: %s", err)
-	}
+	policyStore := protocol.NewPolicyStore(initialPolicy)
+	hosts := initialPolicy.Hosts
+	destinationMappings := initialPolicy.DestinationMappings
 
 	// set callback url and external advertised gateway address
 	url, err := url.Parse(conf.Server.GatewayAddress)
@@ -101,6 +100,7 @@ func main() {
 	security.QuerySigningKey = []byte(conf.Security.QueryTokenSigningKey)
 	security.HostSelection = conf.Server.HostSelection
 	security.Hosts = hosts
+	security.PolicyStore = policyStore
 
 	// init session store
 	web.InitStore([]byte(conf.Server.SessionKey),
@@ -130,6 +130,7 @@ func main() {
 		RdpSigningKey:            conf.Client.SigningKey,
 		AllowedDestinationPorts:  conf.Server.AllowedDestinationPorts,
 		AllowPrivateDestinations: conf.Server.AllowPrivateDestinations,
+		PolicyStore:              policyStore,
 	}
 
 	if conf.Caps.TokenAuth {
@@ -205,6 +206,7 @@ func main() {
 		SmartCardAuth:       conf.Caps.SmartCardAuth,
 		TokenAuth:           conf.Caps.TokenAuth,
 		DestinationMappings: destinationMappings,
+		PolicyStore:         policyStore,
 		ReceiveBuf:          conf.Server.ReceiveBuf,
 		SendBuf:             conf.Server.SendBuf,
 	}
@@ -340,6 +342,7 @@ func main() {
 		TLSConfig:    cfg,
 		TLSNextProto: make(map[string]func(*http.Server, *tls.Conn, http.Handler)), // disable http2
 	}
+	installPolicyReload(opts.ConfigFile, policyStore)
 
 	if conf.Server.Tls == config.TlsDisable {
 		err = server.ListenAndServe()

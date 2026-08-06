@@ -6,15 +6,29 @@ import (
 	"fmt"
 	"log"
 	"strings"
+
+	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/protocol"
 )
 
 var (
 	Hosts         []string
 	HostSelection string
+	PolicyStore   *protocol.PolicyStore
 )
 
 func CheckHost(ctx context.Context, host string) (bool, error) {
-	switch HostSelection {
+	hosts := Hosts
+	hostSelection := HostSelection
+	policy := protocol.GatewayPolicyFromContext(ctx)
+	if policy == nil && PolicyStore != nil {
+		policy = PolicyStore.Load()
+	}
+	if policy != nil {
+		hosts = policy.Hosts
+		hostSelection = policy.HostSelection
+	}
+
+	switch hostSelection {
 	case "any":
 		return true, nil
 	case "signed":
@@ -27,7 +41,7 @@ func CheckHost(ctx context.Context, host string) (bool, error) {
 		}
 
 		log.Printf("Checking host for user %s", s.User.UserName())
-		for _, h := range Hosts {
+		for _, h := range hosts {
 			h = strings.Replace(h, "{{ preferred_username }}", s.User.UserName(), 1)
 			if h == host {
 				return true, nil

@@ -213,6 +213,7 @@ OpenId:
 #  Keytab: /etc/keytabs/rdpgw.keytab
 #  Krb5conf: /etc/krb5.conf
 #  enabled / disabled capabilities
+
 Caps:
  SmartCardAuth: false
  # required for openid connect
@@ -259,6 +260,41 @@ Security:
   # Verifies if the ip used to connect to download the rdp file equals from where the
   # connection is opened.
   VerifyClientIp: true
+```
+
+### Reloading destination policy
+
+Send `SIGHUP` to reload destination authorization and routing without dropping
+active RDP connections:
+
+```shell
+kill -HUP $(pidof rdpgw)
+```
+
+The reload atomically updates these `Server` settings for new requests:
+
+- `Hosts`
+- `Destinations`
+- `HostSelection`
+- `AllowedDestinationPorts`
+- `AllowPrivateDestinations`
+
+Invalid configuration is rejected and the previous policy remains active.
+Existing connections continue with their established upstream connection. Other
+settings, including listeners, TLS, authentication providers, and session keys,
+require a process restart.
+
+For a systemd unit, add:
+
+```ini
+[Service]
+ExecReload=/bin/kill -HUP $MAINPID
+```
+
+Then reload with:
+
+```shell
+systemctl reload rdpgw
 ```
 
 ## How to build & install

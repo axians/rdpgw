@@ -128,16 +128,14 @@ func (p *Processor) Process(ctx context.Context) error {
 				}
 				server, port := p.channelRequest(message.msg)
 				host := net.JoinHostPort(server, strconv.Itoa(int(port)))
-				if p.gw.CheckHost != nil {
-					log.Printf("Verifying %s host connection", host)
-					if ok, _ := p.gw.CheckHost(ctx, host); !ok {
-						log.Printf("Not allowed to connect to %s by policy handler", host)
-						msg := p.channelResponse(E_PROXY_RAP_ACCESSDENIED)
-						p.tunnel.Write(msg)
-						return fmt.Errorf("%x: denied by security policy", E_PROXY_RAP_ACCESSDENIED)
-					}
+				log.Printf("Verifying %s host connection", host)
+				rwc, destination, err := p.gw.authorizeAndOpenHost(ctx, host)
+				if errors.Is(err, ErrHostNotAllowed) {
+					log.Printf("Not allowed to connect to %s by policy handler", host)
+					msg := p.channelResponse(E_PROXY_RAP_ACCESSDENIED)
+					p.tunnel.Write(msg)
+					return fmt.Errorf("%x: denied by security policy", E_PROXY_RAP_ACCESSDENIED)
 				}
-				rwc, destination, err := p.gw.openHost(host)
 				log.Printf("Establishing connection to RDP server: %s via %s", host, destination)
 				if err != nil {
 					log.Printf("Error connecting to %s via %s, %s", host, destination, err)

@@ -23,6 +23,7 @@ import (
 
 	"github.com/andrewheberle/rdpsign"
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/identity"
+	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/protocol"
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/rdp"
 )
 
@@ -54,6 +55,7 @@ type Config struct {
 	// false: only globally-routable addresses are accepted. Operators that
 	// genuinely need to reach private destinations from `any` must opt in.
 	AllowPrivateDestinations bool
+	PolicyStore              *protocol.PolicyStore
 }
 
 // WebConfig represents the web interface configuration
@@ -109,6 +111,7 @@ type Handler struct {
 	webConfig          *WebConfig
 	htmlTemplate       *template.Template
 	destPolicy         destinationPolicy
+	policyStore        *protocol.PolicyStore
 }
 
 // destinationPolicy gates the host strings accepted in `any` host-selection
@@ -210,6 +213,7 @@ func (c *Config) NewHandler() *Handler {
 		rdpDefaults:        c.TemplateFile,
 		templatesPath:      c.TemplatesPath,
 		destPolicy:         newDestinationPolicy(c.AllowedDestinationPorts, c.AllowPrivateDestinations),
+		policyStore:        c.PolicyStore,
 	}
 
 	// set up RDP signer if config values are set
@@ -447,16 +451,31 @@ const fallbackHTMLTemplate = `<!DOCTYPE html>
 </body>
 </html>`
 
-func (h *Handler) selectRandomHost() string {
+func (h *Handler) currentPolicy() (hosts []string, hostSelection string, destPolicy destinationPolicy) {
+	hosts = h.hosts
+	hostSelection = h.hostSelection
+	destPolicy = h.destPolicy
+	if h.policyStore != nil {
+		if policy := h.policyStore.Load(); policy != nil {
+			hosts = policy.Hosts
+			hostSelection = policy.HostSelection
+			destPolicy = newDestinationPolicy(policy.AllowedDestinationPorts, policy.AllowPrivateDestinations)
+		}
+	}
+	return
+}
+
+func (h *Handler) selectRandomHost(hosts []string) string {
 	r := rnd.New(rnd.NewSource(int64(new(maphash.Hash).Sum64())))
-	host := h.hosts[r.Intn(len(h.hosts))]
+	host := hosts[r.Intn(len(hosts))]
 	return host
 }
 
 func (h *Handler) getHost(ctx context.Context, u *url.URL) (string, error) {
-	switch h.hostSelection {
+	policyHosts, hostSelection, destPolicy := h.currentPolicy()
+	switch hostSelection {
 	case "roundrobin":
-		return h.selectRandomHost(), nil
+		return h.selectRandomHost(policyHosts), nil
 	case "signed":
 		hosts, ok := u.Query()["host"]
 		if !ok {
@@ -467,7 +486,7 @@ func (h *Handler) getHost(ctx context.Context, u *url.URL) (string, error) {
 			return "", err
 		}
 		found := false
-		for _, check := range h.hosts {
+		for _, check := range policyHosts {
 			if check == host {
 				found = true
 				break
@@ -483,7 +502,7 @@ func (h *Handler) getHost(ctx context.Context, u *url.URL) (string, error) {
 		if !ok {
 			return "", errors.New("invalid query parameter")
 		}
-		for _, check := range h.hosts {
+		for _, check := range policyHosts {
 			if check == hosts[0] {
 				return hosts[0], nil
 			}
@@ -496,13 +515,13 @@ func (h *Handler) getHost(ctx context.Context, u *url.URL) (string, error) {
 		if !ok {
 			return "", errors.New("invalid query parameter")
 		}
-		if err := h.destPolicy.allow(hosts[0]); err != nil {
+		if err := destPolicy.allow(hosts[0]); err != nil {
 			log.Printf("rejecting `any` destination %q: %s", hosts[0], err)
 			return "", fmt.Errorf("destination not allowed: %s", err)
 		}
 		return hosts[0], nil
 	default:
-		return h.selectRandomHost(), nil
+		return h.selectRandomHost(policyHosts), nil
 	}
 }
 
@@ -659,10 +678,11 @@ func (h *Handler) HandleHostList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	policyHosts, hostSelection, _ := h.currentPolicy()
 	var hosts []Host
 
 	// Simplified host selection - all modes work the same for the user
-	if h.hostSelection == "roundrobin" {
+	if hostSelection == "roundrobin" {
 		hosts = append(hosts, Host{
 			ID:          "roundrobin",
 			Name:        "Available Servers",
@@ -672,7 +692,7 @@ func (h *Handler) HandleHostList(w http.ResponseWriter, r *http.Request) {
 		})
 	} else {
 		// For all other modes (signed, unsigned, any), show the actual hosts
-		for i, hostAddr := range h.hosts {
+		for i, hostAddr := range policyHosts {
 			hosts = append(hosts, Host{
 				ID:          fmt.Sprintf("host_%d", i),
 				Name:        hostAddr,

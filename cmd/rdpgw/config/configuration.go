@@ -62,6 +62,8 @@ const (
 
 	HostSelectionSigned     = "signed"
 	HostSelectionRoundRobin = "roundrobin"
+	HostSelectionAny        = "any"
+	HostSelectionUnsigned   = "unsigned"
 
 	SessionStoreCookie = "cookie"
 	SessionStoreFile   = "file"
@@ -279,11 +281,31 @@ func ToCamel(s string) string {
 
 var Conf Configuration
 
-func Load(configFile string) Configuration {
+func unmarshalConfiguration(k *koanf.Koanf, conf *Configuration) error {
+	koanfTag := koanf.UnmarshalConf{Tag: "koanf"}
+	sections := []struct {
+		name   string
+		target interface{}
+	}{
+		{name: "Server", target: &conf.Server},
+		{name: "OpenId", target: &conf.OpenId},
+		{name: "Header", target: &conf.Header},
+		{name: "Caps", target: &conf.Caps},
+		{name: "Security", target: &conf.Security},
+		{name: "Client", target: &conf.Client},
+		{name: "Kerberos", target: &conf.Kerberos},
+	}
+	for _, section := range sections {
+		if err := k.UnmarshalWithConf(section.name, section.target, koanfTag); err != nil {
+			return fmt.Errorf("decode %s configuration: %w", section.name, err)
+		}
+	}
+	return nil
+}
 
-	var k = koanf.New(".")
-
-	k.Load(confmap.Provider(map[string]interface{}{
+func loadConfigurationData(configFile string) (*koanf.Koanf, error) {
+	k := koanf.New(".")
+	if err := k.Load(confmap.Provider(map[string]interface{}{
 		"Server.Tls":                 "auto",
 		"Server.Port":                443,
 		"Server.SessionStore":        "cookie",
@@ -295,13 +317,15 @@ func Load(configFile string) Configuration {
 		"Client.BandwidthAutoDetect": 1,
 		"Security.VerifyClientIp":    true,
 		"Caps.TokenAuth":             true,
-	}, "."), nil)
+	}, "."), nil); err != nil {
+		return nil, fmt.Errorf("load configuration defaults: %w", err)
+	}
 
 	if _, err := os.Stat(configFile); os.IsNotExist(err) {
 		log.Printf("Config file %s not found, using defaults and environment", configFile)
 	} else {
 		if err := k.Load(file.Provider(configFile), yaml.Parser()); err != nil {
-			log.Fatalf("Error loading config from file: %v", err)
+			return nil, fmt.Errorf("load config from file: %w", err)
 		}
 	}
 
@@ -318,17 +342,36 @@ func Load(configFile string) Configuration {
 		return key, v
 
 	}), nil); err != nil {
-		log.Fatalf("Error loading config from environment: %v", err)
+		return nil, fmt.Errorf("load config from environment: %w", err)
+	}
+	return k, nil
+}
+
+func LoadServerConfig(configFile string) (ServerConfig, error) {
+	k, err := loadConfigurationData(configFile)
+	if err != nil {
+		return ServerConfig{}, err
+	}
+	var server ServerConfig
+	koanfTag := koanf.UnmarshalConf{Tag: "koanf"}
+	if err := k.UnmarshalWithConf("Server", &server, koanfTag); err != nil {
+		return ServerConfig{}, fmt.Errorf("decode Server configuration: %w", err)
+	}
+	if _, err := server.DestinationMappings(); err != nil {
+		return ServerConfig{}, fmt.Errorf("invalid server destinations: %w", err)
+	}
+	return server, nil
+}
+
+func Load(configFile string) Configuration {
+	k, err := loadConfigurationData(configFile)
+	if err != nil {
+		log.Fatalf("Error loading configuration: %v", err)
 	}
 
-	koanfTag := koanf.UnmarshalConf{Tag: "koanf"}
-	k.UnmarshalWithConf("Server", &Conf.Server, koanfTag)
-	k.UnmarshalWithConf("OpenId", &Conf.OpenId, koanfTag)
-	k.UnmarshalWithConf("Header", &Conf.Header, koanfTag)
-	k.UnmarshalWithConf("Caps", &Conf.Caps, koanfTag)
-	k.UnmarshalWithConf("Security", &Conf.Security, koanfTag)
-	k.UnmarshalWithConf("Client", &Conf.Client, koanfTag)
-	k.UnmarshalWithConf("Kerberos", &Conf.Kerberos, koanfTag)
+	if err := unmarshalConfiguration(k, &Conf); err != nil {
+		log.Fatalf("Error decoding configuration: %v", err)
+	}
 	if _, err := Conf.Server.DestinationMappings(); err != nil {
 		log.Fatalf("invalid server destinations: %s", err)
 	}

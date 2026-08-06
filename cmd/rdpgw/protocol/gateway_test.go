@@ -2,10 +2,12 @@ package protocol
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -26,12 +28,89 @@ func TestOpenHostUsesDestinationMapping(t *testing.T) {
 		},
 	}
 
-	_, destination, err := gw.openHost("RDP.EXAMPLE.COM.:3389")
+	_, destination, err := gw.openHost(context.Background(), "RDP.EXAMPLE.COM.:3389")
 	if err == nil {
 		t.Fatal("openHost unexpectedly succeeded")
 	}
 	if destination != "192.0.2.42:3389" || dialed != destination {
 		t.Fatalf("openHost dialed %q and returned %q", dialed, destination)
+	}
+}
+
+func TestAuthorizeAndOpenHostChecksFQDNBeforeDialingMappedIP(t *testing.T) {
+	events := make([]string, 0, 2)
+	gw := Gateway{
+		CheckHost: func(ctx context.Context, host string) (bool, error) {
+			events = append(events, "authorize "+host)
+			return host == "rdp.example.com:3389", nil
+		},
+		DestinationMappings: map[string]string{
+			"rdp.example.com:3389": "192.0.2.42:3389",
+		},
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			events = append(events, "dial "+address)
+			return nil, errors.New("stop after recording destination")
+		},
+	}
+
+	_, _, _ = gw.authorizeAndOpenHost(context.Background(), "rdp.example.com:3389")
+	want := []string{"authorize rdp.example.com:3389", "dial 192.0.2.42:3389"}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("events = %v, want %v", events, want)
+	}
+}
+
+func TestAuthorizeAndOpenHostDoesNotDialDeniedHost(t *testing.T) {
+	dialed := false
+	gw := Gateway{
+		CheckHost: func(ctx context.Context, host string) (bool, error) {
+			return false, nil
+		},
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = true
+			return nil, nil
+		},
+	}
+
+	_, _, err := gw.authorizeAndOpenHost(context.Background(), "denied.example.com:3389")
+	if !errors.Is(err, ErrHostNotAllowed) || dialed {
+		t.Fatalf("authorizeAndOpenHost returned %v with dialed=%v", err, dialed)
+	}
+}
+
+func TestAuthorizeAndOpenHostUsesOnePolicySnapshot(t *testing.T) {
+	oldPolicy := NewGatewayPolicy(
+		[]string{"rdp.example.com:3389"},
+		"unsigned",
+		map[string]string{"rdp.example.com:3389": "192.0.2.1:3389"},
+		nil,
+		false,
+	)
+	store := NewPolicyStore(oldPolicy)
+	var authorizedPolicy *GatewayPolicy
+	var dialed string
+	gw := Gateway{
+		PolicyStore: store,
+		CheckHost: func(ctx context.Context, host string) (bool, error) {
+			authorizedPolicy = GatewayPolicyFromContext(ctx)
+			store.Store(NewGatewayPolicy(
+				[]string{"rdp.example.com:3389"},
+				"unsigned",
+				map[string]string{"rdp.example.com:3389": "192.0.2.2:3389"},
+				nil,
+				false,
+			))
+			return true, nil
+		},
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = address
+			return nil, errors.New("stop after recording destination")
+		},
+	}
+
+	_, _, _ = gw.authorizeAndOpenHost(context.Background(), "rdp.example.com:3389")
+	if authorizedPolicy != oldPolicy || dialed != "192.0.2.1:3389" {
+		t.Fatalf("authorized policy %p and dialed %q, want old policy %p and old mapping", authorizedPolicy, dialed, oldPolicy)
 	}
 }
 
@@ -45,7 +124,7 @@ func TestOpenHostLeavesUnmappedDestinationUnchanged(t *testing.T) {
 	}
 
 	const host = "legacy.example.com:3389"
-	_, destination, _ := gw.openHost(host)
+	_, destination, _ := gw.openHost(context.Background(), host)
 	if destination != host || dialed != host {
 		t.Fatalf("openHost dialed %q and returned %q, want %q", dialed, destination, host)
 	}

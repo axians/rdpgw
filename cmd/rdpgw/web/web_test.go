@@ -18,6 +18,7 @@ import (
 
 	"github.com/andrewheberle/rdpsign"
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/identity"
+	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/protocol"
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/rdp"
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/security"
 	"github.com/spf13/afero"
@@ -188,6 +189,46 @@ func TestGetHostAnyAllowsExplicitOptIn(t *testing.T) {
 		if got != target {
 			t.Errorf("getHost(%q) = %q, want unchanged", target, got)
 		}
+	}
+}
+
+func TestGetHostUsesReloadedPolicy(t *testing.T) {
+	store := protocol.NewPolicyStore(protocol.NewGatewayPolicy(
+		[]string{"old.example.com:3389"},
+		"unsigned",
+		nil,
+		nil,
+		false,
+	))
+	config := Config{
+		Hosts:         []string{"old.example.com:3389"},
+		HostSelection: "unsigned",
+		PolicyStore:   store,
+	}
+	h := config.NewHandler()
+
+	requestURL := &url.URL{Host: "example.com"}
+	values := requestURL.Query()
+	values.Set("host", "old.example.com:3389")
+	requestURL.RawQuery = values.Encode()
+	if _, err := h.getHost(context.Background(), requestURL); err != nil {
+		t.Fatalf("old policy rejected old host: %v", err)
+	}
+
+	store.Store(protocol.NewGatewayPolicy(
+		[]string{"new.example.com:3389"},
+		"unsigned",
+		nil,
+		nil,
+		false,
+	))
+	if _, err := h.getHost(context.Background(), requestURL); err == nil {
+		t.Fatal("reloaded policy still accepted old host")
+	}
+	values.Set("host", "new.example.com:3389")
+	requestURL.RawQuery = values.Encode()
+	if _, err := h.getHost(context.Background(), requestURL); err != nil {
+		t.Fatalf("reloaded policy rejected new host: %v", err)
 	}
 }
 

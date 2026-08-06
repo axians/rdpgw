@@ -54,6 +54,7 @@ type Gateway struct {
 	// DestinationMappings maps an authorized hostname and port to the IP address
 	// and port used for the upstream TCP connection.
 	DestinationMappings map[string]string
+	PolicyStore         *PolicyStore
 
 	// RedirectFlags sets what devices the client is allowed to redirect to the remote host
 	RedirectFlags RedirectFlags
@@ -73,13 +74,21 @@ type Gateway struct {
 	dialTimeout func(network, address string, timeout time.Duration) (net.Conn, error)
 }
 
-func (g *Gateway) openHost(host string) (net.Conn, string, error) {
+func (g *Gateway) openHost(ctx context.Context, host string) (net.Conn, string, error) {
 	canonical, err := CanonicalHostPort(host)
 	if err != nil {
 		return nil, host, err
 	}
+	mappings := g.DestinationMappings
+	if policy := GatewayPolicyFromContext(ctx); policy != nil {
+		mappings = policy.DestinationMappings
+	} else if g.PolicyStore != nil {
+		if policy := g.PolicyStore.Load(); policy != nil {
+			mappings = policy.DestinationMappings
+		}
+	}
 	destination := host
-	if mapped, ok := g.DestinationMappings[canonical]; ok {
+	if mapped, ok := mappings[canonical]; ok {
 		destination = mapped
 	}
 	dial := g.dialTimeout
@@ -88,6 +97,20 @@ func (g *Gateway) openHost(host string) (net.Conn, string, error) {
 	}
 	conn, err := dial("tcp", destination, 15*time.Second)
 	return conn, destination, err
+}
+
+var ErrHostNotAllowed = errors.New("host not allowed")
+
+func (g *Gateway) authorizeAndOpenHost(ctx context.Context, host string) (net.Conn, string, error) {
+	if g.PolicyStore != nil {
+		ctx = WithGatewayPolicy(ctx, g.PolicyStore.Load())
+	}
+	if g.CheckHost != nil {
+		if ok, _ := g.CheckHost(ctx, host); !ok {
+			return nil, host, ErrHostNotAllowed
+		}
+	}
+	return g.openHost(ctx, host)
 }
 
 var upgrader = websocket.Upgrader{}
