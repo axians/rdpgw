@@ -1,8 +1,78 @@
 package config
 
 import (
+	"os"
+	"path/filepath"
+	"reflect"
 	"testing"
 )
+
+func TestLoadDestinationsFromYAML(t *testing.T) {
+	originalConf := Conf
+	Conf = Configuration{}
+	t.Cleanup(func() { Conf = originalConf })
+
+	configFile := filepath.Join(t.TempDir(), "rdpgw.yaml")
+	data := []byte(`Server:
+  Destinations:
+    - Hostname: rdp.example.com
+      Address: 192.0.2.42
+    - Hostname: alternate.example.com
+      Address: 2001:db8::42
+      Port: 3390
+`)
+	if err := os.WriteFile(configFile, data, 0600); err != nil {
+		t.Fatalf("writing config file: %v", err)
+	}
+
+	configuration := Load(configFile)
+	mappings, err := configuration.Server.DestinationMappings()
+	if err != nil {
+		t.Fatalf("DestinationMappings returned an error: %v", err)
+	}
+	want := map[string]string{
+		"rdp.example.com:3389":       "192.0.2.42:3389",
+		"alternate.example.com:3390": "[2001:db8::42]:3390",
+	}
+	if !reflect.DeepEqual(mappings, want) {
+		t.Fatalf("DestinationMappings() = %v, want %v", mappings, want)
+	}
+}
+
+func TestDestinationMappingsRejectInvalidConfiguration(t *testing.T) {
+	tests := []ServerConfig{
+		{Destinations: []DestinationConfig{{Address: "192.0.2.42"}}},
+		{Destinations: []DestinationConfig{{Hostname: "rdp.example.com", Address: "not-an-ip"}}},
+		{Destinations: []DestinationConfig{{Hostname: "rdp.example.com", Address: "192.0.2.42", Port: 70000}}},
+		{Destinations: []DestinationConfig{
+			{Hostname: "rdp.example.com", Address: "192.0.2.42"},
+			{Hostname: "RDP.EXAMPLE.COM.", Address: "192.0.2.43", Port: 3389},
+		}},
+	}
+	for _, server := range tests {
+		if _, err := server.DestinationMappings(); err == nil {
+			t.Fatalf("DestinationMappings accepted invalid configuration: %+v", server.Destinations)
+		}
+	}
+}
+
+func TestEffectiveHostsIncludesCanonicalDestinations(t *testing.T) {
+	server := ServerConfig{
+		Hosts: []string{"legacy.example.com:3389", "RDP.EXAMPLE.COM.:3389"},
+		Destinations: []DestinationConfig{
+			{Hostname: "rdp.example.com", Address: "192.0.2.42"},
+			{Hostname: "second.example.com", Address: "192.0.2.43"},
+		},
+	}
+	hosts, err := server.EffectiveHosts()
+	if err != nil {
+		t.Fatalf("EffectiveHosts returned an error: %v", err)
+	}
+	want := []string{"legacy.example.com:3389", "RDP.EXAMPLE.COM.:3389", "second.example.com:3389"}
+	if !reflect.DeepEqual(hosts, want) {
+		t.Fatalf("EffectiveHosts() = %v, want %v", hosts, want)
+	}
+}
 
 func TestHeaderEnabled(t *testing.T) {
 	cases := []struct {
