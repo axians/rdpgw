@@ -3,9 +3,12 @@ package config
 import (
 	"fmt"
 	"log"
+	"net"
 	"os"
+	"strconv"
 	"strings"
 
+	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/protocol"
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/security"
 	"github.com/knadh/koanf/parsers/yaml"
 	"github.com/knadh/koanf/providers/confmap"
@@ -80,22 +83,23 @@ type Configuration struct {
 }
 
 type ServerConfig struct {
-	GatewayAddress       string   `koanf:"gatewayaddress"`
-	Port                 int      `koanf:"port"`
-	CertFile             string   `koanf:"certfile"`
-	KeyFile              string   `koanf:"keyfile"`
-	Hosts                []string `koanf:"hosts"`
-	HostSelection        string   `koanf:"hostselection"`
-	SessionKey           string   `koanf:"sessionkey"`
-	SessionEncryptionKey string   `koanf:"sessionencryptionkey"`
-	SessionStore         string   `koanf:"sessionstore"`
-	MaxSessionLength     int      `koanf:"maxsessionlength"`
-	SendBuf              int      `koanf:"sendbuf"`
-	ReceiveBuf           int      `koanf:"receivebuf"`
-	Tls                  string   `koanf:"tls"`
-	Authentication       []string `koanf:"authentication"`
-	AuthSocket           string   `koanf:"authsocket"`
-	BasicAuthTimeout     int      `koanf:"basicauthtimeout"`
+	GatewayAddress       string              `koanf:"gatewayaddress"`
+	Port                 int                 `koanf:"port"`
+	CertFile             string              `koanf:"certfile"`
+	KeyFile              string              `koanf:"keyfile"`
+	Hosts                []string            `koanf:"hosts"`
+	Destinations         []DestinationConfig `koanf:"destinations"`
+	HostSelection        string              `koanf:"hostselection"`
+	SessionKey           string              `koanf:"sessionkey"`
+	SessionEncryptionKey string              `koanf:"sessionencryptionkey"`
+	SessionStore         string              `koanf:"sessionstore"`
+	MaxSessionLength     int                 `koanf:"maxsessionlength"`
+	SendBuf              int                 `koanf:"sendbuf"`
+	ReceiveBuf           int                 `koanf:"receivebuf"`
+	Tls                  string              `koanf:"tls"`
+	Authentication       []string            `koanf:"authentication"`
+	AuthSocket           string              `koanf:"authsocket"`
+	BasicAuthTimeout     int                 `koanf:"basicauthtimeout"`
 	// AllowedDestinationPorts gates the TCP ports `hostselection: any` may
 	// forward to. Empty defaults to {3389}. Ignored for the curated host
 	// modes (roundrobin, signed, unsigned).
@@ -109,6 +113,73 @@ type ServerConfig struct {
 	// Empty (the default) makes the gateway ignore X-Forwarded-For
 	// entirely and use r.RemoteAddr.
 	TrustedProxies []string `koanf:"trustedproxies"`
+}
+
+type DestinationConfig struct {
+	Hostname string `koanf:"hostname"`
+	Address  string `koanf:"address"`
+	Port     int    `koanf:"port"`
+}
+
+func (d DestinationConfig) Endpoints() (requested string, dial string, err error) {
+	hostname := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(d.Hostname), "."))
+	if hostname == "" || strings.ContainsAny(hostname, " :/[]") {
+		return "", "", fmt.Errorf("invalid destination hostname %q", d.Hostname)
+	}
+	ip := net.ParseIP(strings.TrimSpace(d.Address))
+	if ip == nil {
+		return "", "", fmt.Errorf("destination %q has invalid IP address %q", hostname, d.Address)
+	}
+	port := d.Port
+	if port == 0 {
+		port = 3389
+	}
+	if port < 1 || port > 65535 {
+		return "", "", fmt.Errorf("destination %q has invalid port %d", hostname, d.Port)
+	}
+	requested, err = protocol.CanonicalHostPort(net.JoinHostPort(hostname, strconv.Itoa(port)))
+	if err != nil {
+		return "", "", err
+	}
+	return requested, net.JoinHostPort(ip.String(), strconv.Itoa(port)), nil
+}
+
+func (s *ServerConfig) DestinationMappings() (map[string]string, error) {
+	mappings := make(map[string]string, len(s.Destinations))
+	for _, destination := range s.Destinations {
+		requested, dial, err := destination.Endpoints()
+		if err != nil {
+			return nil, err
+		}
+		if _, exists := mappings[requested]; exists {
+			return nil, fmt.Errorf("duplicate destination %q", requested)
+		}
+		mappings[requested] = dial
+	}
+	return mappings, nil
+}
+
+func (s *ServerConfig) EffectiveHosts() ([]string, error) {
+	if _, err := s.DestinationMappings(); err != nil {
+		return nil, err
+	}
+	hosts := append([]string(nil), s.Hosts...)
+	seen := make(map[string]struct{}, len(hosts)+len(s.Destinations))
+	for _, host := range hosts {
+		key := strings.ToLower(host)
+		if canonical, err := protocol.CanonicalHostPort(host); err == nil {
+			key = canonical
+		}
+		seen[key] = struct{}{}
+	}
+	for _, destination := range s.Destinations {
+		requested, _, _ := destination.Endpoints()
+		if _, exists := seen[requested]; !exists {
+			hosts = append(hosts, requested)
+			seen[requested] = struct{}{}
+		}
+	}
+	return hosts, nil
 }
 
 type KerberosConfig struct {
@@ -258,6 +329,9 @@ func Load(configFile string) Configuration {
 	k.UnmarshalWithConf("Security", &Conf.Security, koanfTag)
 	k.UnmarshalWithConf("Client", &Conf.Client, koanfTag)
 	k.UnmarshalWithConf("Kerberos", &Conf.Kerberos, koanfTag)
+	if _, err := Conf.Server.DestinationMappings(); err != nil {
+		log.Fatalf("invalid server destinations: %s", err)
+	}
 
 	if err := checkDefaultSecrets(&Conf); err != nil {
 		log.Fatalf("refusing to start: %s", err)

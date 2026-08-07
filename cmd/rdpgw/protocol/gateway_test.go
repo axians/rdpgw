@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"bufio"
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,43 @@ import (
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/identity"
 	"github.com/patrickmn/go-cache"
 )
+
+func TestOpenHostUsesDestinationMapping(t *testing.T) {
+	var dialed string
+	gw := Gateway{
+		DestinationMappings: map[string]string{
+			"rdp.example.com:3389": "192.0.2.42:3389",
+		},
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = address
+			return nil, errors.New("stop after recording destination")
+		},
+	}
+
+	_, destination, err := gw.openHost("RDP.EXAMPLE.COM.:3389")
+	if err == nil {
+		t.Fatal("openHost unexpectedly succeeded")
+	}
+	if destination != "192.0.2.42:3389" || dialed != destination {
+		t.Fatalf("openHost dialed %q and returned %q", dialed, destination)
+	}
+}
+
+func TestOpenHostLeavesUnmappedDestinationUnchanged(t *testing.T) {
+	var dialed string
+	gw := Gateway{
+		dialTimeout: func(network, address string, timeout time.Duration) (net.Conn, error) {
+			dialed = address
+			return nil, errors.New("stop after recording destination")
+		},
+	}
+
+	const host = "legacy.example.com:3389"
+	_, destination, _ := gw.openHost(host)
+	if destination != host || dialed != host {
+		t.Fatalf("openHost dialed %q and returned %q, want %q", dialed, destination, host)
+	}
+}
 
 func TestHeaderHasToken(t *testing.T) {
 	cases := []struct {

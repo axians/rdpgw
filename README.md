@@ -161,6 +161,13 @@ Server:
  Hosts:
   - localhost:3389
   - my-{{ preferred_username }}-host:3389
+ # Optional hostname-to-IP mappings. The hostname is authorized and remains
+ # visible to the RDP client, while rdpgw connects to Address. Port defaults
+ # to 3389. Destinations are automatically included in the host list.
+ Destinations:
+  - Hostname: rdp.example.com
+    Address: 192.0.2.42
+    Port: 3389
  # if true the server randomly selects a host to connect to
  # valid options are: 
  #  - roundrobin, which selects a random host from the list (default)
