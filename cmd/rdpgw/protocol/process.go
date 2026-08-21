@@ -10,7 +10,6 @@ import (
 	"log"
 	"net"
 	"strconv"
-	"time"
 
 	"github.com/bolkedebruin/rdpgw/cmd/rdpgw/identity"
 )
@@ -138,14 +137,15 @@ func (p *Processor) Process(ctx context.Context) error {
 						return fmt.Errorf("%x: denied by security policy", E_PROXY_RAP_ACCESSDENIED)
 					}
 				}
-				log.Printf("Establishing connection to RDP server: %s", host)
-				p.tunnel.rwc, err = net.DialTimeout("tcp", host, time.Second*15)
+				rwc, destination, err := p.gw.openHost(host)
+				log.Printf("Establishing connection to RDP server: %s via %s", host, destination)
 				if err != nil {
-					log.Printf("Error connecting to %s, %s", host, err)
+					log.Printf("Error connecting to %s via %s, %s", host, destination, err)
 					msg := p.channelResponse(E_PROXY_INTERNALERROR)
 					p.tunnel.Write(msg)
 					return err
 				}
+				p.tunnel.rwc = rwc
 				p.tunnel.TargetServer = host
 				log.Printf("Connection established")
 				msg := p.channelResponse(ERROR_SUCCESS)

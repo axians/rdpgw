@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -28,6 +29,18 @@ type CheckPAACookieFunc func(context.Context, string) (bool, error)
 type CheckClientNameFunc func(context.Context, string) (bool, error)
 type CheckHostFunc func(context.Context, string) (bool, error)
 
+func CanonicalHostPort(hostport string) (string, error) {
+	host, port, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return "", fmt.Errorf("invalid destination %q: %w", hostport, err)
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	if host == "" {
+		return "", fmt.Errorf("invalid destination %q: hostname is empty", hostport)
+	}
+	return net.JoinHostPort(host, port), nil
+}
+
 type Gateway struct {
 	// CheckPAACookie verifies if the PAA cookie sent by the client is valid
 	CheckPAACookie CheckPAACookieFunc
@@ -37,6 +50,10 @@ type Gateway struct {
 
 	// CheckHost verifies if the client is allowed to connect to the remote host
 	CheckHost CheckHostFunc
+
+	// DestinationMappings maps an authorized hostname and port to the IP address
+	// and port used for the upstream TCP connection.
+	DestinationMappings map[string]string
 
 	// RedirectFlags sets what devices the client is allowed to redirect to the remote host
 	RedirectFlags RedirectFlags
@@ -52,6 +69,25 @@ type Gateway struct {
 
 	ReceiveBuf int
 	SendBuf    int
+
+	dialTimeout func(network, address string, timeout time.Duration) (net.Conn, error)
+}
+
+func (g *Gateway) openHost(host string) (net.Conn, string, error) {
+	canonical, err := CanonicalHostPort(host)
+	if err != nil {
+		return nil, host, err
+	}
+	destination := host
+	if mapped, ok := g.DestinationMappings[canonical]; ok {
+		destination = mapped
+	}
+	dial := g.dialTimeout
+	if dial == nil {
+		dial = net.DialTimeout
+	}
+	conn, err := dial("tcp", destination, 15*time.Second)
+	return conn, destination, err
 }
 
 var upgrader = websocket.Upgrader{}
