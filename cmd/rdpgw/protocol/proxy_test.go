@@ -159,6 +159,32 @@ func TestDialFromEnvironmentRejectsInvalidProxy(t *testing.T) {
 	assert.Nil(t, conn)
 }
 
+func TestBypassProxy(t *testing.T) {
+	tests := []struct {
+		name     string
+		noProxy  string
+		address  string
+		expected bool
+	}{
+		{name: "wildcard", noProxy: "*", address: "rdp.example:3389", expected: true},
+		{name: "domain", noProxy: "example.com", address: "rdp.example.com:3389", expected: true},
+		{name: "subdomains only", noProxy: ".example.com", address: "example.com:3389", expected: false},
+		{name: "case insensitive", noProxy: "EXAMPLE.COM", address: "rdp.example.com:3389", expected: true},
+		{name: "matching port", noProxy: "rdp.example:3389", address: "rdp.example:3389", expected: true},
+		{name: "different port", noProxy: "rdp.example:443", address: "rdp.example:3389", expected: false},
+		{name: "CIDR", noProxy: "192.0.2.0/24", address: "192.0.2.10:3389", expected: true},
+		{name: "IPv6", noProxy: "2001:db8::1", address: "[2001:db8::1]:3389", expected: true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			actual, err := bypassProxy(test.noProxy, test.address)
+			require.NoError(t, err)
+			assert.Equal(t, test.expected, actual)
+		})
+	}
+}
+
 func TestDialContextClosesLateConnection(t *testing.T) {
 	proxyClient, proxyServer := net.Pipe()
 	t.Cleanup(func() {

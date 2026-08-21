@@ -12,6 +12,7 @@ import (
 	"os"
 	"time"
 
+	"golang.org/x/net/http/httpproxy"
 	"golang.org/x/net/proxy"
 )
 
@@ -83,11 +84,24 @@ func dialFromEnvironment(ctx context.Context, network, address string) (net.Conn
 	}
 
 	if noProxy := firstEnvironmentValue("NO_PROXY", "no_proxy"); noProxy != "" {
-		perHost := proxy.NewPerHost(dialer, forward)
-		perHost.AddFromString(noProxy)
-		dialer = perHost
+		bypass, err := bypassProxy(noProxy, address)
+		if err != nil {
+			return nil, fmt.Errorf("evaluate NO_PROXY: %w", err)
+		}
+		if bypass {
+			dialer = forward
+		}
 	}
 	return dialContext(ctx, dialer, network, address)
+}
+
+func bypassProxy(noProxy, address string) (bool, error) {
+	proxyForURL := (&httpproxy.Config{
+		HTTPProxy: "http://proxy.invalid",
+		NoProxy:   noProxy,
+	}).ProxyFunc()
+	proxyURL, err := proxyForURL(&url.URL{Scheme: "http", Host: address})
+	return proxyURL == nil, err
 }
 
 func firstEnvironmentValue(names ...string) string {
@@ -191,15 +205,9 @@ func dialContext(ctx context.Context, dialer proxy.Dialer, network, address stri
 		conn net.Conn
 		err  error
 	}
-	resultChannel := make(chan result, 1)
+	resultChannel := make(chan result)
 	go func() {
 		conn, err := dialer.Dial(network, address)
-		if ctx.Err() != nil {
-			if conn != nil {
-				conn.Close()
-			}
-			return
-		}
 		select {
 		case resultChannel <- result{conn: conn, err: err}:
 		case <-ctx.Done():
